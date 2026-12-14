@@ -6,143 +6,173 @@
 
 # Gnirehtet Continued by Synthos
 
-Reverse tethering over ADB for Android devices and Meta Quest headsets. Allows your device to use your computer's internet connection over USB without root access.
+Give your Meta Quest (or Android device) your PC's internet connection over the USB cable, and keep it connected through unplugs, sleep and glitches. No root needed.
 
-> [!TIP]
-> ### Primarily Focused on VR Headsets & Continuous Wired Play
-> This edition is specifically engineered for standalone and PCVR headsets (such as Meta Quest 2, Quest 3, Quest Pro, and Pico devices).
->
-> Because of this, it is tuned for continuous high-bandwidth traffic.
+Built for VR headsets and long wired sessions (Quest 2, Quest 3, Quest Pro, Pico), based on [Gnirehtet](https://github.com/Genymobile/gnirehtet) by Genymobile.
 
 ---
 
-## Changes in This Fork
+## Two ways to connect
 
-* **Rock-Solid Automatic Link Recovery:** Standard batch scripts stop or hang when an ADB connection breaks. A Python supervisor (`gnirehtet_watchdog.py`) monitors device state, cleans up stale tunnels when the device sleeps or disconnects, and restores the reverse tether the moment it reconnects.
-* **Java Relay Only:** The legacy Rust relay was removed in favor of the Java NIO implementation, which handles sudden socket drops without leaking port bindings or locking threads.
-* **Automatic APK Installation:** Checks for the `com.genymobile.gnirehtet` package on connect and installs `gnirehtet.apk` automatically if it is not present.
-* **Modern Java & ZGC:** Updated to build on modern JDKs (up to Java 25). Automatically applies `-XX:+UseZGC` when available to keep GC pauses minimal under heavy traffic.
-* **Automatic Tool Discovery:** Finds `adb` and `java` in standard system paths (Android SDK, JDK installs, PATH) without requiring manual configuration.
-* **Simple Launchers:** Includes `run_watchdog.cmd` for Windows and `run_watchdog.sh` for Linux/macOS.
-* **Native USB Network Link (v3, Windows):** On headsets that support it (tested on Quest 3), the cable becomes a real network link shared through Windows Internet Connection Sharing: no VPN, no relay, and the PC can reach the headset directly. The ADB reverse relay remains as an automatic fallback.
+The watchdog picks the best one automatically.
 
----
+| | **Native USB link** (default on Windows) | **ADB reverse relay** (fallback) |
+|---|---|---|
+| How it works | The cable becomes a real network connection; Windows shares your internet with it | A VPN app on the headset tunnels traffic through ADB to a relay on the PC |
+| VPN on the headset | None | Yes (uses Android's only VPN slot) |
+| PC can reach the headset | Yes (`192.168.137.x`) | No |
+| Protocols | Everything | TCP and UDP over IPv4 |
+| Needs | Windows, administrator rights, a device that supports it (tested: Quest 3) | Any OS, Java, Android 5.0+ |
 
-## Why Java Over Rust?
-
-Upstream Gnirehtet offered both Java and Rust versions of the desktop relay. We dropped Rust and kept Java because it is much more reliable for long VR sessions:
-
-1. **Better Disconnect Recovery:**  
-   ADB reverse tunnels drop frequently—whether from a cable bump, headset sleep, or random ADB transport glitches. With the Rust relay, sudden drops often locked up port 31416, forcing you to manually kill the process. The Java relay resets cleanly on disconnect without freezing the port.
-
-2. **No GC Pauses with Modern Java:**  
-   Concerns about Java usually come down to garbage collection stutter. On modern Java (17+), the Z Garbage Collector (`-XX:+UseZGC`) keeps pause times under a millisecond, so throughput stays smooth even under heavy VR traffic.
-
-3. **Portability:**  
-   A single `.jar` runs on Windows, Linux, and macOS without needing platform-specific compilers or native C runtime dependencies.
+If the native link can't come up, the watchdog uses the relay and keeps retrying native in the background, switching over (and stopping the VPN) once it works.
 
 ---
 
-## Quick Start
+## Quick start
 
-### Requirements
-* **Computer:** Windows, Linux, or macOS with **Python 3** and **Java 17+** (Java 21 or 25 recommended for low-latency ZGC).
-* **ADB:** [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools) installed and in your `PATH` or standard SDK directory.
-* **Device:** Android 5.0+ or Meta Quest with **USB debugging enabled**.
+### 1. What you need
+* **PC:** Windows 10/11 for the native link (Linux and macOS use the relay), **Python 3.8+**, and **Java 17+** for the relay fallback (Java 21 or 25 recommended).
+* **ADB:** [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools), on your `PATH` or in the standard Android SDK folder.
+* **Headset:** Developer Mode / **USB debugging enabled**.
 
-### Running
+### 2. Get it
+Download `gnirehtet-continued-<version>.zip` from the [latest release](https://github.com/GRIMREAPER35487/Gnirehtet-Continued/releases/latest) and unzip it anywhere.
 
-* **Windows:** Run `run_watchdog.cmd` (or double-click it). It asks for administrator rights once, which the native USB network link needs. Decline (or pass `--no-elevate`) to use only the ADB reverse relay.
-* **Linux / macOS:** Run `./run_watchdog.sh` (ADB reverse relay).
+### 3. Run it
+* **Windows:** double-click **`run_watchdog.cmd`** and accept the administrator prompt (the native link needs it to set up internet sharing). Declining is fine: you get the relay instead.
+* **Linux / macOS:** `./run_watchdog.sh`
 
-In the default `auto` mode, the supervisor:
-1. Waits for a device over ADB.
-2. **Native USB link (Windows, administrator):** switches the headset's USB port to network (NCM) mode, enables Windows Internet Connection Sharing (ICS) from the PC's internet connection to the headset's USB network adapter, waits for the headset to get an address (`192.168.137.x`), and checks that it reaches the internet through the cable.
-3. **Fallback:** if the native link cannot come up, it installs `gnirehtet.apk` if needed, starts the Java relay, sets up the ADB reverse tunnel (`localabstract:gnirehtet` $\leftrightarrow$ `tcp:31416`) and launches the Android VPN client. It retries the native link in the background (with backoff) and switches over, stopping the VPN, once it works.
-4. Continuously monitors link health and recovers automatically if the connection drops (unplug, sleep, Windows network changes).
-
----
-
-## Native USB Network Link
-
-The headset's USB port can act as a network adapter (USB CDC-NCM). Windows sees it as a **"UsbNcm Host Device"** adapter. Windows ICS gives that adapter `192.168.137.1`, hands out an address to the headset (DHCP), and routes its traffic to your internet connection. Android on the Quest manages the interface (`usb0`) as a regular Ethernet network, so every app uses it.
-
-Compared to the ADB reverse relay:
-* No VPN on the headset (the VPN slot stays free) and no relay process on the PC.
-* Any protocol works (not only TCP/UDP over IPv4).
-* The PC can open connections to the headset (`192.168.137.x`), and the link does not depend on ADB once it is up.
-
-Requirements and notes:
-* **Windows, with administrator rights** (ICS, adapter and firewall settings). `run_watchdog.cmd` asks for them once.
-* **Device support:** Android must manage `usb0` as Ethernet. The Quest 3 does; other devices are detected automatically and use the ADB reverse relay instead.
-* **ICS conflicts:** Windows shares a connection with a single other connection. If internet sharing currently goes to another connection, the watchdog does not take it over silently: run `setup_ics.cmd` once to move it to the headset.
-* The watchdog adds a Windows Firewall rule (`Gnirehtet Quest USB`) that allows inbound connections from the headset subnet, for apps that connect from the headset to the PC.
-* Unplugging the cable or rebooting the headset resets its USB mode; the watchdog switches it back to network mode when it reconnects.
-
-`setup_ics.cmd` can also be run by hand to enable ICS for the headset adapter.
-
----
-
-## Command-Line Options
-
-Arguments can be passed to `run_watchdog.cmd` / `run_watchdog.sh` or directly to `gnirehtet_watchdog.py`:
+Plug in the headset. The first time, put it on and accept **Allow USB debugging**. When it's connected you'll see:
 
 ```text
-usage: gnirehtet_watchdog.py [-h] [-s SERIAL] [-p PORT] [--mode {auto,native,adb}]
-                             [--native] [--legacy] [--no-elevate] [--adb ADB]
-                             [--java JAVA] [--jar JAR] [--jvm-args JVM_ARGS]
-                             [-v] [--interval INTERVAL]
-
-options:
-  -h, --help            Show this help message and exit
-  -s, --serial SERIAL   Target specific device serial (default: auto-detects first device)
-  -p, --port PORT       Relay server port (default: 31416)
-  --mode {auto,native,adb}
-                        auto: native USB network link, falling back to the ADB reverse relay (default)
-                        native: native USB network link only; adb: ADB reverse relay only
-  --native, --ncm       Same as --mode native
-  --legacy, --adb-only  Same as --mode adb
-  --no-elevate          run_watchdog.cmd: do not ask for administrator rights (native USB disabled)
-  --adb ADB             Custom path to adb executable
-  --java JAVA           Custom path to java executable
-  --jar JAR             Custom path to gnirehtet.jar
-  --jvm-args JVM_ARGS   Custom JVM arguments (e.g. '-XX:+UseZGC -Xms1g -Xmx1g')
-  -v, --verbose         Verbose relay and packet activity logging
-  --interval INTERVAL   Device polling interval in seconds (default: 1.0)
+[OK] Native USB link active on [2G97...]: headset 192.168.137.60 on usb0, PC 192.168.137.1 ('Ethernet 3'). No VPN or relay in the path.
 ```
+
+or, with the relay:
+
+```text
+[OK] Tether active on [2G97...] via the ADB reverse relay.
+```
+
+Leave the window open. The watchdog keeps the connection alive and restores it after unplugs, sleep or network changes.
+
+---
+
+## How it works
+
+### Native USB link
+1. The watchdog switches the headset's USB port to network mode (USB CDC-NCM). Windows shows a new **"UsbNcm Host Device"** network adapter.
+2. It turns on **Windows Internet Connection Sharing (ICS)** from your internet connection to that adapter. Windows gives the adapter `192.168.137.1` and hands the headset an address.
+3. Android manages the headset's `usb0` interface as a regular Ethernet network, so every app uses it.
+4. The watchdog only reports success once the headset can reach the internet through the cable.
+5. While connected, it checks the link every 5 seconds, and every 30 seconds checks that the adapter and ICS are still in place (re-enabling ICS if Windows turned it off).
+
+### ADB reverse relay
+1. Installs or updates `gnirehtet.apk` on the device.
+2. Starts the Java relay (`gnirehtet.jar`) and an ADB reverse tunnel (`localabstract:gnirehtet` ↔ `tcp:31416`).
+3. Starts the Gnirehtet VPN on the device, which sends all traffic through the tunnel to the relay.
+4. If the tunnel drops, the device reconnects and the relay resumes its connections, so apps like Virtual Desktop survive short outages.
+
+### What changes on your PC
+The native link makes these changes, and leaves them in place when the watchdog stops:
+* **ICS** is enabled from your internet connection to the headset adapter. To undo: `ncpa.cpl` → your internet adapter → Properties → Sharing → untick sharing.
+* A **firewall rule** `Gnirehtet Quest USB` allows inbound connections from `192.168.137.0/24` (apps on the headset connecting to the PC). To remove it:
+  ```powershell
+  netsh advfirewall firewall delete rule name="Gnirehtet Quest USB"
+  ```
+* The headset adapter's network is set to **Private**, and Windows power saving is turned off for it.
+
+On the headset, only the USB mode changes. It resets when you unplug the cable or reboot, and the watchdog sets it again on the next connect.
+
+---
+
+## Troubleshooting
+
+| You see | What to do |
+|---|---|
+| `Native USB disabled: ... needs administrator rights` | Start `run_watchdog.cmd` and accept the administrator prompt. |
+| `Internet Connection Sharing is already used by another connection` | Windows can share your internet with only one connection. Run **`setup_ics.cmd`** once to move it to the headset. |
+| `Native USB is not supported on [...]` | Android on that device doesn't use the USB network interface. The relay is used instead; nothing to do. |
+| `Device unauthorized!` | Put the headset on and accept **Allow USB debugging**. |
+| `VPN did not come up` (relay) | Wake the headset and accept the VPN prompt. |
+| `ADB command timed out` | ADB is slow to answer. With the native link, your connection isn't affected. |
+| No internet on the headset in native mode | Check that the PC itself is online, then run `setup_ics.cmd` to re-apply sharing. |
+
+`setup_ics.cmd` can always be run by hand: it finds the headset adapter and your internet connection automatically.
+
+---
+
+## Command-line options
+
+Pass them to `run_watchdog.cmd` / `run_watchdog.sh`, or to `gnirehtet_watchdog.py` directly.
+
+| Option | Meaning |
+|---|---|
+| `--mode auto` | Native USB link, relay as fallback **(default)** |
+| `--mode native` (`--native`, `--ncm`) | Native USB link only, never the relay |
+| `--mode adb` (`--legacy`, `--adb-only`) | Relay only |
+| `--no-elevate` | `run_watchdog.cmd`: don't ask for administrator rights (relay only) |
+| `-s`, `--serial SERIAL` | Use this device (default: the first one connected) |
+| `-p`, `--port PORT` | Relay port (default: `31416`) |
+| `--adb`, `--java`, `--jar PATH` | Custom paths (default: auto-detected) |
+| `--jvm-args "ARGS"` | JVM arguments for the relay (default: ZGC when available) |
+| `-v`, `--verbose` | Log relay and packet activity |
+| `--interval SECONDS` | Device polling interval (default: `1.0`) |
 
 Example:
 ```powershell
-.\run_watchdog.cmd --port 31416
+.\run_watchdog.cmd --mode adb --port 31417
 ```
 
 ---
 
-## Building from Source
+## What's in the release
 
-### Java Relay (`relay-java`)
-Requires JDK 17, 21, or 25:
+| File | Purpose |
+|---|---|
+| `run_watchdog.cmd` / `run_watchdog.sh` | Launchers |
+| `gnirehtet_watchdog.py` | The watchdog (supervisor) |
+| `ncm_windows.py` | Windows side of the native USB link (adapter, ICS, firewall) |
+| `setup_ics.cmd` / `setup_ics.ps1` | Enable internet sharing for the headset by hand |
+| `gnirehtet.jar` | Relay (fallback) |
+| `gnirehtet.apk` | Headset VPN app (fallback; installed automatically) |
+
+---
+
+## Changes from upstream Gnirehtet
+
+* **Native USB network link** with automatic relay fallback (v3).
+* **Auto-recovery watchdog** that restores the connection after unplugs, sleep and ADB glitches, without restarting apps when it can avoid it.
+* **Connection resume** in the relay, so open connections survive a short tunnel drop.
+* **Java relay only:** the Rust relay was removed. The Java relay recovers cleanly from sudden drops, runs everywhere from one `.jar`, and uses ZGC on modern Java for sub-millisecond GC pauses.
+* **Automatic setup:** finds `adb` and `java`, and installs or updates the APK.
+
+---
+
+## Building from source
+
+Requires JDK 17, 21 or 25 (and the Android SDK for the app). See [DEVELOP.md](DEVELOP.md) for the architecture.
 
 ```powershell
+# Relay -> relay-java/build/libs/gnirehtet.jar
 cd relay-java
 .\gradlew.bat assembleRelease
-```
-*(On Linux/macOS: `./gradlew assembleRelease`)*
 
-The output JAR is generated at `relay-java/build/libs/gnirehtet.jar`.
-
-### Android Client (`app`)
-Can be built using Android Studio or the root Gradle wrapper with the Android SDK and NDK installed:
-
-```powershell
+# Android app (from the repository root)
 .\gradlew.bat assembleRelease
+
+# Watchdog tests
+python -m pytest tests
 ```
+*(On Linux/macOS use `./gradlew`.)*
+
+Pushing a `v*` tag builds everything in GitHub Actions and publishes the release zip.
 
 ---
 
-## License & Attribution
+## License & attribution
 
-This project is licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-* **Original Author:** [Genymobile](https://www.genymobile.com/) ([Original Repository](https://github.com/Genymobile/gnirehtet)), Copyright (C) 2017 Genymobile.
-* **Continuation & Modifications:** Copyright (C) 2026 Synthos.
+* **Original author:** [Genymobile](https://www.genymobile.com/) ([original repository](https://github.com/Genymobile/gnirehtet)), Copyright (C) 2017 Genymobile.
+* **Continuation & modifications:** Copyright (C) 2026 Synthos.
