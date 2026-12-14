@@ -12,6 +12,23 @@ permissions:
   contents: write
 
 jobs:
+  test-watchdog:
+    name: Test Watchdog
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run watchdog unit tests
+        run: |
+          python -m pip install pytest
+          python -m pytest tests -q
+
   build-relay:
     name: Build Java Relay
     runs-on: ubuntu-latest
@@ -135,6 +152,9 @@ jobs:
           cp dist-jar/gnirehtet.jar bundle/gnirehtet.jar
           cp dist-apk/gnirehtet.apk bundle/gnirehtet.apk
           cp gnirehtet_watchdog.py bundle/
+          cp ncm_windows.py bundle/
+          cp setup_ics.cmd bundle/
+          cp setup_ics.ps1 bundle/
           cp run_watchdog.cmd bundle/
           cp run_watchdog.sh bundle/
           chmod +x bundle/run_watchdog.sh

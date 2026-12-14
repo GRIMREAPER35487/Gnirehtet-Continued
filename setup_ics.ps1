@@ -1,185 +1,199 @@
 <#
 .SYNOPSIS
-    Enables Windows Internet Connection Sharing (ICS) from PC Internet (Wi-Fi) to Quest USB (Ethernet 4).
-    Must be run from an elevated session (e.g. via setup_ics.cmd).
+    Enables Windows Internet Connection Sharing (ICS) from the PC's internet connection to the
+    Quest USB (UsbNcm) network adapter. Must be run from an elevated session (e.g. via setup_ics.cmd).
+
+.DESCRIPTION
+    Used interactively through setup_ics.cmd, and non-interactively by gnirehtet_watchdog.py.
+
+    Exit codes:
+      0  ICS is (now) active from the internet connection to the headset adapter
+      1  error
+      2  -CheckOnly: ICS is not configured for the headset adapter
+      3  another connection already receives the shared internet (a second private connection);
+         nothing was changed (run setup_ics.cmd once to confirm replacing it, or pass -Force)
+      4  not running as administrator
 #>
 
 param(
-    [string]$InternetName = "Wi-Fi",
-    [string]$HeadsetName = "Ethernet 4",
-    # Disable sharing on other connections without asking for confirmation
-    [switch]$Force
+    # Name of the internet connection to share; auto-detected from the default route if empty
+    [string]$InternetName = "",
+    # Name of the headset connection; auto-detected (UsbNcm adapter) if empty
+    [string]$HeadsetName = "",
+    # Interface index of the headset adapter (takes precedence over -HeadsetName)
+    [int]$HeadsetIfIndex = 0,
+    # Replace sharing on other connections without asking for confirmation
+    [switch]$Force,
+    # Never prompt (for use by the watchdog)
+    [switch]$NonInteractive,
+    # Only report whether ICS is configured for the headset adapter (exit 0 or 2); change nothing
+    [switch]$CheckOnly
 )
 
-# Check Administrator privileges (no recursive loop!)
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Write-Host "[ERROR] This script requires Administrator rights." -ForegroundColor Red
-    Write-Host "Please launch 'setup_ics.cmd' by right-clicking it and selecting 'Run as administrator'." -ForegroundColor Yellow
-    Read-Host "Press Enter to exit"
-    exit 1
+function Write-Info($msg, $color = "Gray") {
+    Write-Host $msg -ForegroundColor $color
 }
 
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "   Windows Internet Connection Sharing (ICS) Setup        " -ForegroundColor Cyan
-Write-Host "==========================================================" -ForegroundColor Cyan
+function Exit-With($code) {
+    if (-not $NonInteractive -and $code -ne 0 -and -not $CheckOnly) {
+        Read-Host "Press Enter to exit"
+    }
+    exit $code
+}
 
-# 1. Register hnetcfg.dll COM library
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Info "[ERROR] This script requires Administrator rights." Red
+    Write-Info "Launch 'setup_ics.cmd' (it asks for elevation) or right-click it and select 'Run as administrator'." Yellow
+    Exit-With 4
+}
+
+if (-not $NonInteractive -and -not $CheckOnly) {
+    Write-Info "==========================================================" Cyan
+    Write-Info "   Windows Internet Connection Sharing (ICS) Setup        " Cyan
+    Write-Info "==========================================================" Cyan
+}
+
+# 1. Resolve the headset adapter
+$headset = $null
+if ($HeadsetIfIndex -gt 0) {
+    $headset = Get-NetAdapter -InterfaceIndex $HeadsetIfIndex -ErrorAction SilentlyContinue
+} elseif ($HeadsetName) {
+    $headset = Get-NetAdapter -Name $HeadsetName -ErrorAction SilentlyContinue
+}
+if (-not $headset) {
+    $headset = Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object { $_.InterfaceDescription -match "UsbNcm" } |
+        Sort-Object @{ Expression = { $_.Status -eq "Up" }; Descending = $true } |
+        Select-Object -First 1
+}
+if (-not $headset) {
+    Write-Info "[ERROR] Could not find the Quest USB (UsbNcm) network adapter." Red
+    Write-Info "Make sure the headset is plugged in and in USB network (NCM) mode." Yellow
+    Exit-With 1
+}
+
+# 2. Resolve the internet adapter: the given name, else the lowest-metric default route that is not the headset
+$internet = $null
+if ($InternetName) {
+    $internet = Get-NetAdapter -Name $InternetName -ErrorAction SilentlyContinue
+}
+if (-not $internet) {
+    $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+        Where-Object { $_.InterfaceIndex -ne $headset.ifIndex } |
+        Sort-Object { $_.RouteMetric + (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceMetric } |
+        Select-Object -First 1
+    if ($route) {
+        $internet = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue
+    }
+}
+if (-not $internet) {
+    Write-Info "[ERROR] Could not find the PC's internet connection (no default route)." Red
+    Exit-With 1
+}
+
+# 3. Map both adapters to their ICS connections (matched by interface GUID, never by name)
 regsvr32 /s hnetcfg.dll
-
-# 2. Instantiate NetSharingManager COM object
 $netShare = New-Object -ComObject HNetCfg.HNetShare
 
-# 3. Locate connections
 $pubConn = $null
 $privConn = $null
-
+$others = @()
 foreach ($conn in $netShare.EnumEveryConnection) {
     try {
         $props = $netShare.NetConnectionProps.Invoke($conn)
-        if ($props.Name -eq $InternetName) {
+        $guid = [string]$props.Guid
+        if ($guid -ieq [string]$internet.InterfaceGuid) {
             $pubConn = $conn
-        }
-        if ($props.Name -eq $HeadsetName -or $props.Name -like "*UsbNcm*") {
+        } elseif ($guid -ieq [string]$headset.InterfaceGuid) {
             $privConn = $conn
+        } else {
+            $cfg = $netShare.INetSharingConfigurationForINetConnection.Invoke($conn)
+            if ($cfg.SharingEnabled) {
+                $others += [pscustomobject]@{ Name = $props.Name; Config = $cfg; Type = $cfg.SharingConnectionType }
+            }
         }
     } catch {}
 }
-
-# Auto-detect fallback if not found by exact name
-if (-not $pubConn) {
-    $defRoute = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($defRoute) {
-        $pubName = $defRoute.InterfaceAlias
-        Write-Host "Auto-detected active internet connection: '$pubName'" -ForegroundColor Yellow
-        foreach ($conn in $netShare.EnumEveryConnection) {
-            try {
-                if ($netShare.NetConnectionProps.Invoke($conn).Name -eq $pubName) {
-                    $pubConn = $conn
-                    break
-                }
-            } catch {}
-        }
-    }
+if (-not $pubConn -or -not $privConn) {
+    Write-Info "[ERROR] Windows does not list '$($internet.Name)' or '$($headset.Name)' as a shareable connection." Red
+    Exit-With 1
 }
 
-if (-not $privConn) {
-    $ncm = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -match "UsbNcm|NCM" } | Select-Object -First 1
-    if ($ncm) {
-        $privName = $ncm.Name
-        Write-Host "Auto-detected UsbNcm adapter: '$privName'" -ForegroundColor Yellow
-        foreach ($conn in $netShare.EnumEveryConnection) {
-            try {
-                if ($netShare.NetConnectionProps.Invoke($conn).Name -eq $privName) {
-                    $privConn = $conn
-                    break
-                }
-            } catch {}
-        }
-    }
-}
-
-if (-not $pubConn) {
-    Write-Host "[ERROR] Could not find internet adapter ($InternetName)." -ForegroundColor Red
-    Read-Host "Press Enter to exit"
-    exit 1
-}
-
-if (-not $privConn) {
-    Write-Host "[ERROR] Could not find UsbNcm headset adapter ($HeadsetName)." -ForegroundColor Red
-    Write-Host "Make sure the headset is plugged into USB." -ForegroundColor Yellow
-    Read-Host "Press Enter to exit"
-    exit 1
-}
-
-$pubName = $netShare.NetConnectionProps.Invoke($pubConn).Name
-$privName = $netShare.NetConnectionProps.Invoke($privConn).Name
-
-Write-Host "Sharing Internet from: '$pubName'" -ForegroundColor Green
-Write-Host "Target Headset adapter: '$privName'" -ForegroundColor Green
-
-# 4. Windows allows only one shared (public) / home (private) pair: sharing must be disabled on any
-#    other connection. Never touch other connections silently.
 $pubCfg = $netShare.INetSharingConfigurationForINetConnection.Invoke($pubConn)
 $privCfg = $netShare.INetSharingConfigurationForINetConnection.Invoke($privConn)
-
-$otherShared = @()
-foreach ($conn in $netShare.EnumEveryConnection) {
-    try {
-        $name = $netShare.NetConnectionProps.Invoke($conn).Name
-        if ($name -eq $pubName -or $name -eq $privName) {
-            continue
-        }
-        $cfg = $netShare.INetSharingConfigurationForINetConnection.Invoke($conn)
-        if ($cfg.SharingEnabled) {
-            $otherShared += [pscustomobject]@{ Name = $name; Config = $cfg }
-        }
-    } catch {}
-}
-
-if ($otherShared.Count -gt 0) {
-    Write-Host ""
-    Write-Host "[WARN] Internet Connection Sharing is currently enabled on other connection(s):" -ForegroundColor Yellow
-    foreach ($other in $otherShared) {
-        Write-Host "         - '$($other.Name)'" -ForegroundColor Yellow
-    }
-    Write-Host "       Windows supports only one shared connection pair, so sharing will be DISABLED on them." -ForegroundColor Yellow
-    if (-not $Force) {
-        $answer = Read-Host "Continue? [y/N]"
-        if ($answer -notmatch '^(y|yes)$') {
-            Write-Host "Aborted, nothing was changed." -ForegroundColor Yellow
-            exit 1
-        }
-    }
-    foreach ($other in $otherShared) {
-        try {
-            $other.Config.DisableSharing()
-            Write-Host "Disabled sharing on '$($other.Name)'." -ForegroundColor Yellow
-        } catch {
-            Write-Host "[ERROR] Could not disable sharing on '$($other.Name)': $($_.Exception.Message)" -ForegroundColor Red
-            Read-Host "Press Enter to exit"
-            exit 1
-        }
-    }
-}
-
-# Our own two connections: reset them only if they are not already shared the right way
-# (SharingConnectionType: 0 = Public / Internet, 1 = Private / Local Headset)
+# SharingConnectionType: 0 = public (internet side), 1 = private (receives the shared internet)
 $pubOk = $pubCfg.SharingEnabled -and $pubCfg.SharingConnectionType -eq 0
 $privOk = $privCfg.SharingEnabled -and $privCfg.SharingConnectionType -eq 1
-foreach ($cfg in @(@{ Cfg = $pubCfg; Ok = $pubOk }, @{ Cfg = $privCfg; Ok = $privOk })) {
-    if ($cfg.Cfg.SharingEnabled -and -not $cfg.Ok) {
-        try { $cfg.Cfg.DisableSharing() } catch {}
+
+if ($CheckOnly) {
+    if ($pubOk -and $privOk -and $others.Count -eq 0) {
+        Write-Info "ICS active: '$($internet.Name)' -> '$($headset.Name)'"
+        exit 0
+    }
+    Write-Info "ICS not configured: '$($internet.Name)' -> '$($headset.Name)'"
+    exit 2
+}
+
+if (-not $NonInteractive) {
+    Write-Info "Sharing Internet from: '$($internet.Name)'" Green
+    Write-Info "Target Headset adapter: '$($headset.Name)'" Green
+}
+
+# 4. Windows allows a single shared pair. A connection shared as public elsewhere is just a previous
+#    internet connection (e.g. Wi-Fi before switching to Ethernet): replace it. Another connection shared
+#    as private means another device receives the shared internet: never take it away silently.
+$otherPrivate = @($others | Where-Object { $_.Type -eq 1 })
+if ($otherPrivate.Count -gt 0 -and -not $Force) {
+    $names = ($otherPrivate | ForEach-Object { "'$($_.Name)'" }) -join ", "
+    if ($NonInteractive) {
+        Write-Info "[CONFLICT] Internet sharing currently goes to $names. Run setup_ics.cmd once to move it to the headset." Yellow
+        exit 3
+    }
+    Write-Info "[WARN] Internet Connection Sharing currently goes to $names." Yellow
+    Write-Info "       Windows supports only one shared connection, so it will be moved to the headset." Yellow
+    $answer = Read-Host "Continue? [y/N]"
+    if ($answer -notmatch '^(y|yes)$') {
+        Write-Info "Aborted, nothing was changed." Yellow
+        exit 3
+    }
+}
+foreach ($other in $others) {
+    try {
+        $other.Config.DisableSharing()
+        Write-Info "Disabled sharing on '$($other.Name)'." Yellow
+    } catch {
+        Write-Info "[ERROR] Could not disable sharing on '$($other.Name)': $($_.Exception.Message)" Red
+        Exit-With 1
     }
 }
 
-Start-Sleep -Milliseconds 800
+# 5. Our own two connections: reset them only if they are not already shared the right way
+if ($pubCfg.SharingEnabled -and -not $pubOk) { try { $pubCfg.DisableSharing() } catch {} }
+if ($privCfg.SharingEnabled -and -not $privOk) { try { $privCfg.DisableSharing() } catch {} }
 
-# 5. Enable sharing (0 = Public / Internet, 1 = Private / Local Headset)
-try {
-    if (-not $pubOk) {
-        $pubCfg.EnableSharing(0)
+if (-not ($pubOk -and $privOk)) {
+    Start-Sleep -Milliseconds 800
+    try {
+        if (-not $pubOk) { $pubCfg.EnableSharing(0) }
+        if (-not $privOk) { $privCfg.EnableSharing(1) }
+    } catch {
+        Write-Info "[ERROR] Failed to enable Internet Connection Sharing: $($_.Exception.Message)" Red
+        Exit-With 1
     }
-    if (-not $privOk) {
-        $privCfg.EnableSharing(1)
-    }
-} catch {
-    Write-Host "[ERROR] Failed to enable Internet Connection Sharing: $($_.Exception.Message)" -ForegroundColor Red
-    Read-Host "Press Enter to exit"
-    exit 1
 }
 
-# 6. Ensure Windows SharedAccess (ICS) service is enabled and running
+# 6. Ensure the Windows SharedAccess (ICS) service is enabled and running, and survives reboots
 Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
 Start-Service -Name SharedAccess -ErrorAction SilentlyContinue
-
-# 7. Enable reboot persistence in registry
 $regPath = "HKLM:\Software\Microsoft\Windows\CurrentVersion\SharedAccess"
 if (Test-Path $regPath) {
     Set-ItemProperty -Path $regPath -Name "EnableRebootPersistConnection" -Value 1 -ErrorAction SilentlyContinue
 }
 
-Write-Host ""
-Write-Host "[SUCCESS] Windows Internet Connection Sharing (ICS) is active!" -ForegroundColor Green
-Write-Host "Your Quest will now receive direct, full-speed internet over the USB cable." -ForegroundColor Green
-Write-Host ""
+Write-Info "[SUCCESS] Internet Connection Sharing is active: '$($internet.Name)' -> '$($headset.Name)'." Green
+if (-not $NonInteractive) {
+    Write-Info "Start the watchdog (run_watchdog.cmd) to bring up the headset's USB network link." Green
+    Write-Host ""
+}
+exit 0

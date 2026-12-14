@@ -24,7 +24,7 @@ Reverse tethering over ADB for Android devices and Meta Quest headsets. Allows y
 * **Modern Java & ZGC:** Updated to build on modern JDKs (up to Java 25). Automatically applies `-XX:+UseZGC` when available to keep GC pauses minimal under heavy traffic.
 * **Automatic Tool Discovery:** Finds `adb` and `java` in standard system paths (Android SDK, JDK installs, PATH) without requiring manual configuration.
 * **Simple Launchers:** Includes `run_watchdog.cmd` for Windows and `run_watchdog.sh` for Linux/macOS.
-* **[Experimental] Native USB CDC-NCM Mode:** Opt-in flag (`--native`) to experiment with direct hardware Ethernet gadget routing at 3.8 Gbps.
+* **Native USB Network Link (v3, Windows):** On headsets that support it (tested on Quest 3), the cable becomes a real network link shared through Windows Internet Connection Sharing: no VPN, no relay, and the PC can reach the headset directly. The ADB reverse relay remains as an automatic fallback.
 
 ---
 
@@ -50,35 +50,36 @@ Upstream Gnirehtet offered both Java and Rust versions of the desktop relay. We 
 * **ADB:** [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools) installed and in your `PATH` or standard SDK directory.
 * **Device:** Android 5.0+ or Meta Quest with **USB debugging enabled**.
 
-### Running (Default Stable Mode)
+### Running
 
-* **Windows:** Run `run_watchdog.cmd` (or double-click it).
-* **Linux / macOS:** Run `./run_watchdog.sh`.
+* **Windows:** Run `run_watchdog.cmd` (or double-click it). It asks for administrator rights once, which the native USB network link needs. Decline (or pass `--no-elevate`) to use only the ADB reverse relay.
+* **Linux / macOS:** Run `./run_watchdog.sh` (ADB reverse relay).
 
-The supervisor will:
-1. Start the Java relay server (`gnirehtet.jar`).
-2. Wait for a device over ADB.
-3. Install `gnirehtet.apk` if missing.
-4. Set up the ADB reverse tunnel (`localabstract:gnirehtet` $\leftrightarrow$ `tcp:31416`) and launch the Android VPN client.
-5. Continuously monitor link health and recover automatically if the connection drops.
+In the default `auto` mode, the supervisor:
+1. Waits for a device over ADB.
+2. **Native USB link (Windows, administrator):** switches the headset's USB port to network (NCM) mode, enables Windows Internet Connection Sharing (ICS) from the PC's internet connection to the headset's USB network adapter, waits for the headset to get an address (`192.168.137.x`), and checks that it reaches the internet through the cable.
+3. **Fallback:** if the native link cannot come up, it installs `gnirehtet.apk` if needed, starts the Java relay, sets up the ADB reverse tunnel (`localabstract:gnirehtet` $\leftrightarrow$ `tcp:31416`) and launches the Android VPN client. It retries the native link in the background (with backoff) and switches over, stopping the VPN, once it works.
+4. Continuously monitors link health and recovers automatically if the connection drops (unplug, sleep, Windows network changes).
 
 ---
 
-## Experimental: Native USB CDC-NCM Mode (`--native`)
+## Native USB Network Link
 
-> [!WARNING]
-> ### Work In Progress / Experimental Status
-> Meta Quest headsets feature an NCM USB Ethernet gadget capable of 3.8 Gbps direct physical networking. You can experiment with this pipeline by passing `--native` (or `--ncm`).
->
-> **Known Limitations:**
-> * **Internet Routing / NAT:** In native mode, the headset operates as an ordinary network adapter (`usb0`). On Windows, unless Windows NAT (`WinNAT` on Hyper-V) or Windows Internet Connection Sharing (ICS via `setup_ics.cmd`) is actively routing internet to the UsbNcm adapter, the headset has no internet.
-> * **VR Cloud Auth:** VR streaming apps like Virtual Desktop require an active internet connection on the headset at startup for account authentication; without internet routing over the cable (or Wi-Fi left on), streamer discovery will fail.
-> * **Recommendation:** For daily use, stick with the **default mode** (standard ADB reverse tunnel), which reliably provides internet to all apps without special network configuration.
+The headset's USB port can act as a network adapter (USB CDC-NCM). Windows sees it as a **"UsbNcm Host Device"** adapter. Windows ICS gives that adapter `192.168.137.1`, hands out an address to the headset (DHCP), and routes its traffic to your internet connection. Android on the Quest manages the interface (`usb0`) as a regular Ethernet network, so every app uses it.
 
-To test the experimental mode:
-```powershell
-.\run_watchdog.cmd --native
-```
+Compared to the ADB reverse relay:
+* No VPN on the headset (the VPN slot stays free) and no relay process on the PC.
+* Any protocol works (not only TCP/UDP over IPv4).
+* The PC can open connections to the headset (`192.168.137.x`), and the link does not depend on ADB once it is up.
+
+Requirements and notes:
+* **Windows, with administrator rights** (ICS, adapter and firewall settings). `run_watchdog.cmd` asks for them once.
+* **Device support:** Android must manage `usb0` as Ethernet. The Quest 3 does; other devices are detected automatically and use the ADB reverse relay instead.
+* **ICS conflicts:** Windows shares a connection with a single other connection. If internet sharing currently goes to another connection, the watchdog does not take it over silently: run `setup_ics.cmd` once to move it to the headset.
+* The watchdog adds a Windows Firewall rule (`Gnirehtet Quest USB`) that allows inbound connections from the headset subnet, for apps that connect from the headset to the PC.
+* Unplugging the cable or rebooting the headset resets its USB mode; the watchdog switches it back to network mode when it reconnects.
+
+`setup_ics.cmd` can also be run by hand to enable ICS for the headset adapter.
 
 ---
 
@@ -87,23 +88,27 @@ To test the experimental mode:
 Arguments can be passed to `run_watchdog.cmd` / `run_watchdog.sh` or directly to `gnirehtet_watchdog.py`:
 
 ```text
-usage: gnirehtet_watchdog.py [-h] [-s SERIAL] [-p PORT] [--native] [--legacy]
-                             [--host HOST] [--adb ADB] [--java JAVA]
-                             [--jar JAR] [--jvm-args JVM_ARGS]
-                             [--interval INTERVAL]
+usage: gnirehtet_watchdog.py [-h] [-s SERIAL] [-p PORT] [--mode {auto,native,adb}]
+                             [--native] [--legacy] [--no-elevate] [--adb ADB]
+                             [--java JAVA] [--jar JAR] [--jvm-args JVM_ARGS]
+                             [-v] [--interval INTERVAL]
 
 options:
-  -h, --help           Show this help message and exit
-  -s, --serial SERIAL  Target specific device serial (default: auto-detects first device)
-  -p, --port PORT      Relay server port (default: 31416)
-  --native, --ncm      [Experimental] Opt-in to native USB CDC-NCM mode (work in progress)
-  --legacy             Explicitly specify standard ADB reverse tunnel (default behavior)
-  --host HOST          Custom PC host IP for Native USB mode (auto-detected if omitted)
-  --adb ADB            Custom path to adb executable
-  --java JAVA          Custom path to java executable
-  --jar JAR            Custom path to gnirehtet.jar
-  --jvm-args JVM_ARGS  Custom JVM arguments (e.g. '-XX:+UseZGC -Xms1g -Xmx1g')
-  --interval INTERVAL  Device polling interval in seconds (default: 1.0)
+  -h, --help            Show this help message and exit
+  -s, --serial SERIAL   Target specific device serial (default: auto-detects first device)
+  -p, --port PORT       Relay server port (default: 31416)
+  --mode {auto,native,adb}
+                        auto: native USB network link, falling back to the ADB reverse relay (default)
+                        native: native USB network link only; adb: ADB reverse relay only
+  --native, --ncm       Same as --mode native
+  --legacy, --adb-only  Same as --mode adb
+  --no-elevate          run_watchdog.cmd: do not ask for administrator rights (native USB disabled)
+  --adb ADB             Custom path to adb executable
+  --java JAVA           Custom path to java executable
+  --jar JAR             Custom path to gnirehtet.jar
+  --jvm-args JVM_ARGS   Custom JVM arguments (e.g. '-XX:+UseZGC -Xms1g -Xmx1g')
+  -v, --verbose         Verbose relay and packet activity logging
+  --interval INTERVAL   Device polling interval in seconds (default: 1.0)
 ```
 
 Example:
