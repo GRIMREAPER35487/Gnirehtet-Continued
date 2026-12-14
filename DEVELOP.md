@@ -16,7 +16,7 @@ This document explains the architecture and developer workflow for Gnirehtet Con
 ## Build Commands
 
 ### 1. Building the Desktop Relay (`relay-java`)
-The relay server runs on Gradle 9.1:
+The relay server builds with Gradle 9.9:
 
 ```powershell
 cd relay-java
