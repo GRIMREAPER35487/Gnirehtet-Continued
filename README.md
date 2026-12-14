@@ -6,9 +6,13 @@
 
 # Gnirehtet Continued by Synthos
 
-Give your Meta Quest (or Android device) your PC's internet connection over the USB cable, and keep it connected through unplugs, sleep and glitches. No root needed.
+Give your Meta Quest (or Android device) your PC's internet connection over the USB cable, and keep it connected through unplugs, sleep and glitches. No root needed. Based on [Gnirehtet](https://github.com/Genymobile/gnirehtet) by Genymobile.
 
-Built for VR headsets and long wired sessions (Quest 2, Quest 3, Quest Pro, Pico), based on [Gnirehtet](https://github.com/Genymobile/gnirehtet) by Genymobile.
+> [!TIP]
+> ### Primarily Focused on VR Headsets & Continuous Wired Play
+> This edition is specifically engineered for standalone and PCVR headsets (such as Meta Quest 2, Quest 3, Quest Pro, and Pico devices).
+>
+> Because of this, it is tuned for continuous high-bandwidth traffic.
 
 ---
 
