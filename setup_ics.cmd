@@ -14,7 +14,7 @@ powershell -NoProfile -Command "$q = [char]34; Start-Process -FilePath $env:ComS
 exit /b
 
 :elevated
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_ics.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_ics.ps1" -Reset
 echo.
 pause
 endlocal

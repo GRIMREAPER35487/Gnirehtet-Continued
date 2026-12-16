@@ -54,8 +54,11 @@ NATIVE_RETRY_BASE_DELAY = 30.0
 NATIVE_RETRY_MAX_DELAY = 600.0
 # Native: how long to wait for the UsbNcm adapter to appear on the PC after switching the USB mode
 NATIVE_ADAPTER_TIMEOUT_SEC = 20.0
-# Native: how long to wait for the headset to get an address on its USB interface
+# Native: how long to wait for the headset to get an address on its USB interface. When ICS was already on,
+# the address normally comes within seconds of asking; if not, ICS is reset (turned off and on) and the wait
+# starts again: after a Windows restart, ICS can report sharing as enabled while its DHCP server does not answer.
 NATIVE_LEASE_TIMEOUT_SEC = 60.0
+NATIVE_LEASE_BEFORE_ICS_RESET_SEC = 20.0
 # Native: ask the headset to restart DHCP if it has no address after this long (Android backs off between requests)
 NATIVE_DHCP_KICK_AFTER_SEC = 8.0
 # Native: how often the PC side (adapter up, ICS still sharing) is checked
@@ -305,7 +308,7 @@ class GnirehtetSupervisor:
         self.native_headset_ip: Optional[str] = None
         self.native_adapter_index: Optional[int] = None
         self.native_unsupported_serials = set()
-        self.native_ready_adapters = set()  # adapters already hardened (power management, network profile)
+        self.native_replugged_serials = set()  # devices whose USB link was re-plugged since the watchdog started
         self.firewall_ready = False
         self.ics_conflict_reported = False
         self.last_native_pc_check = 0.0
@@ -513,11 +516,23 @@ class GnirehtetSupervisor:
         """Makes the headset ask for an address right away, instead of waiting for its DHCP retry backoff."""
         self.device_shell(serial, f"cmd ethernet set-ip-configuration {iface} dhcp", timeout=8.0)
 
-    def switch_usb_to_ncm(self, serial: str) -> Optional[str]:
-        """Puts the headset's USB port in network (NCM) mode. Returns None on success, else the reason."""
+    def switch_usb_to_ncm(self, serial: str, replug: bool = False) -> Optional[str]:
+        """Puts the headset's USB port in network (NCM) mode. Returns None on success, else the reason.
+        With replug, the USB link is reset even if already in network mode, as if the cable was replugged:
+        Windows does not always answer on an adapter it did not see (re)appear, e.g. after a PC restart."""
         code, out = self.device_shell(serial, "svc usb getFunctions")
         if code == 0 and usb_functions_include_ncm(out):
-            return None
+            if not replug:
+                return None
+            log_info(f"Reconnecting the USB network link of [{serial}] (like replugging the cable)...")
+            code, out = self.device_shell(serial, "svc usb resetUsbGadget", timeout=10.0)
+            if code != 0 or "usage" in out.lower() or "unknown" in out.lower():
+                # older Android without resetUsbGadget: leave network mode, then enter it again
+                self.device_shell(serial, "svc usb setFunctions", timeout=10.0)
+            time.sleep(1.5)
+            code, _ = self.run_adb(["-s", serial, "wait-for-device"], timeout=25.0)
+            if code != 0:
+                return "the headset did not come back on adb after reconnecting its USB link"
         log_info(f"Switching the USB mode of [{serial}] to network (NCM)...")
         code, out = self.device_shell(serial, "svc usb setFunctions ncm", timeout=10.0)
         if code != 0 and "setCurrentFunctions" not in out:
@@ -569,9 +584,8 @@ class GnirehtetSupervisor:
         """Makes Windows share its internet connection to the headset adapter.
         Returns (ok, changed): changed is True if ICS had to be (re)configured."""
         if_index = int(adapter["ifIndex"])
-        if if_index not in self.native_ready_adapters:
-            ncm_windows.harden_adapter(if_index)
-            self.native_ready_adapters.add(if_index)
+        # every time: Windows marks the network Public again whenever it thinks it is a new one
+        ncm_windows.harden_adapter(if_index)
         if not self.firewall_ready:
             self.firewall_ready = ncm_windows.ensure_firewall()
             if not self.firewall_ready:
@@ -593,8 +607,27 @@ class GnirehtetSupervisor:
                 self.ics_conflict_reported = True
             return False, False
         last = out.splitlines()[-1] if out else "no output"
+        if code == -1 and ncm_windows.ics_is_active(if_index):
+            # the script timed out, but after the change was made
+            log_success("Windows Internet Connection Sharing is active for the headset.")
+            return True, True
         log_warn(f"Windows Internet Connection Sharing setup failed (code {code}): {last}")
         return False, False
+
+    def reset_ics(self, adapter: dict) -> Optional[str]:
+        """Turns ICS off and on again for the headset adapter. Returns the PC's address on it, or None."""
+        if_index = int(adapter["ifIndex"])
+        log_warn("Windows reports Internet Connection Sharing as on, but the headset gets no address from it "
+                 "(the ICS service can hang after a Windows restart). Restarting the ICS service...")
+        code, out = ncm_windows.run_ics_script(if_index, reset=True)
+        if code != ncm_windows.ICS_OK:
+            last = out.splitlines()[-1] if out else "no output"
+            log_warn(f"Restarting Windows Internet Connection Sharing reported a problem (code {code}): {last}")
+            # never trust the exit code alone (a timeout may come after the change was made): check the real state
+            if code == ncm_windows.ICS_CONFLICT or not ncm_windows.ics_is_active(if_index):
+                return None
+        log_success("Windows Internet Connection Sharing restarted and active for the headset.")
+        return self.wait_for_pc_ip(if_index)
 
     def wait_for_pc_ip(self, if_index: int) -> Optional[str]:
         """ICS gives the headset adapter its address (192.168.137.1) a moment after being enabled."""
@@ -607,8 +640,11 @@ class GnirehtetSupervisor:
                 return None
             time.sleep(1.0)
 
-    def wait_for_headset_lease(self, serial: str, iface: str, pc_ip: str, kick_now: bool) -> Optional[str]:
+    def wait_for_headset_lease(self, serial: str, iface: str, pc_ip: str, kick_now: bool,
+                               timeout: Optional[float] = None) -> Optional[str]:
         """Waits for the headset to get an address in the PC's subnet. Returns it, or None."""
+        if timeout is None:
+            timeout = NATIVE_LEASE_TIMEOUT_SEC
         start = time.time()
         last_kick = 0.0
         if kick_now:
@@ -619,7 +655,7 @@ class GnirehtetSupervisor:
             if ip and same_subnet24(ip, pc_ip):
                 return ip
             now = time.time()
-            if now - start >= NATIVE_LEASE_TIMEOUT_SEC:
+            if now - start >= timeout:
                 return None
             if now - start >= NATIVE_DHCP_KICK_AFTER_SEC and now - last_kick >= 15.0:
                 log_info(f"No address on the headset's {iface} yet; asking it to request one again...")
@@ -640,6 +676,25 @@ class GnirehtetSupervisor:
                 time.sleep(2.0)
         return result
 
+    def connect_pc_side(self, iface: str) -> Optional[Tuple[dict, str, bool]]:
+        """Finds the headset's adapter on the PC and shares the internet connection to it.
+        Returns (adapter, PC address, ICS changed), or None after scheduling a retry."""
+        adapter = self.wait_for_ncm_adapter()
+        if not adapter:
+            self.schedule_native_retry("Windows did not show an active 'UsbNcm Host Device' network adapter")
+            return None
+        if_index = int(adapter["ifIndex"])
+        log_info(f"PC adapter: '{adapter.get('Name')}' (ifIndex {if_index}). Headset interface: {iface}.")
+        ok, ics_changed = self.prepare_pc_side(adapter)
+        if not ok:
+            self.schedule_native_retry("Windows Internet Connection Sharing could not be enabled for the headset")
+            return None
+        pc_ip = self.wait_for_pc_ip(if_index)
+        if not pc_ip:
+            self.schedule_native_retry(f"the PC adapter '{adapter.get('Name')}' got no address from ICS")
+            return None
+        return adapter, pc_ip, ics_changed
+
     def stop_adb_transport(self, serial: str):
         """Native mode carries the traffic itself: the VPN would capture it, and the relay is unused."""
         self.run_adb(["-s", serial, "shell", "am", "force-stop", "com.genymobile.gnirehtet"])
@@ -651,7 +706,11 @@ class GnirehtetSupervisor:
         and returns False (the caller decides whether to fall back to the ADB reverse relay)."""
         log_info(f"Bringing up the native USB network link on [{serial}]...")
 
-        reason = self.switch_usb_to_ncm(serial)
+        # The first time in this run, reconnect the USB link even if the headset is already in network mode:
+        # after a PC restart Windows may not answer on the adapter until it sees it (re)appear.
+        replug = serial not in self.native_replugged_serials
+        self.native_replugged_serials.add(serial)
+        reason = self.switch_usb_to_ncm(serial, replug=replug)
         if reason:
             self.schedule_native_retry(reason)
             return False
@@ -664,26 +723,37 @@ class GnirehtetSupervisor:
             self.schedule_native_retry(reason)
             return False
 
-        adapter = self.wait_for_ncm_adapter()
-        if not adapter:
-            self.schedule_native_retry("Windows did not show an active 'UsbNcm Host Device' network adapter")
+        link = self.connect_pc_side(iface)
+        if not link:
             return False
+        adapter, pc_ip, ics_changed = link
         if_index = int(adapter["ifIndex"])
-        log_info(f"PC adapter: '{adapter.get('Name')}' (ifIndex {if_index}). Headset interface: {iface}.")
-
-        ok, ics_changed = self.prepare_pc_side(adapter)
-        if not ok:
-            self.schedule_native_retry("Windows Internet Connection Sharing could not be enabled for the headset")
-            return False
-        pc_ip = self.wait_for_pc_ip(if_index)
-        if not pc_ip:
-            self.schedule_native_retry(f"the PC adapter '{adapter.get('Name')}' got no address from ICS")
-            return False
 
         log_info(f"Waiting for the headset to get an address from the PC ({pc_ip})...")
-        headset_ip = self.wait_for_headset_lease(serial, iface, pc_ip, kick_now=ics_changed)
+        if ics_changed:
+            headset_ip = self.wait_for_headset_lease(serial, iface, pc_ip, kick_now=True)
+        else:
+            # ICS was already on: the headset gets an address within seconds of asking when everything works
+            headset_ip = self.wait_for_headset_lease(serial, iface, pc_ip, kick_now=True,
+                                                     timeout=NATIVE_LEASE_BEFORE_ICS_RESET_SEC)
+            if not headset_ip:
+                # 1. reconnect the USB link, so Windows sees the adapter (re)appear
+                log_warn("The headset gets no address from the PC. Reconnecting its USB network link...")
+                if self.switch_usb_to_ncm(serial, replug=True) is None:
+                    link = self.connect_pc_side(iface)
+                    if not link:
+                        return False
+                    adapter, pc_ip, _ = link
+                    if_index = int(adapter["ifIndex"])
+                    headset_ip = self.wait_for_headset_lease(serial, iface, pc_ip, kick_now=True,
+                                                             timeout=NATIVE_LEASE_BEFORE_ICS_RESET_SEC)
+            if not headset_ip:
+                # 2. the ICS service itself can hang: restart it
+                pc_ip = self.reset_ics(adapter)
+                if pc_ip:
+                    headset_ip = self.wait_for_headset_lease(serial, iface, pc_ip, kick_now=True)
         if not headset_ip:
-            self.schedule_native_retry(f"the headset got no address on {iface} within {int(NATIVE_LEASE_TIMEOUT_SEC)}s")
+            self.schedule_native_retry(f"the headset got no address on {iface} from Windows Internet Connection Sharing")
             return False
 
         # From here on the USB network carries the traffic: stop the VPN, which would capture it
@@ -720,6 +790,7 @@ class GnirehtetSupervisor:
             log_warn("Windows Internet Connection Sharing stopped sharing to the headset; re-enabling it...")
             ok, _ = self.prepare_pc_side(adapter)
             return True if ok else None
+        ncm_windows.ensure_private_profile(if_index)
         return True
 
     def check_native_health(self, serial: str) -> Optional[bool]:

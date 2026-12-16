@@ -27,11 +27,48 @@ param(
     # Never prompt (for use by the watchdog)
     [switch]$NonInteractive,
     # Only report whether ICS is configured for the headset adapter (exit 0 or 2); change nothing
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    # Restart the Windows ICS service first, then (re-)enable sharing. After a Windows restart the ICS service
+    # can hang: it reports sharing as enabled but serves no addresses, and cannot even be stopped normally.
+    [switch]$Reset
 )
 
 function Write-Info($msg, $color = "Gray") {
     Write-Host $msg -ForegroundColor $color
+}
+
+# Restarts the ICS service (SharedAccess). A hung service does not stop when asked: its process is then ended,
+# but only if it hosts nothing else. Returns $true once the service runs again.
+function Restart-IcsService {
+    $svc = Get-Service SharedAccess -ErrorAction SilentlyContinue
+    if (-not $svc) { return $false }
+    if ($svc.Status -ne 'Stopped') {
+        try { Stop-Service SharedAccess -Force -NoWait -ErrorAction Stop } catch {}
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Service SharedAccess).Status -ne 'Stopped' -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+        }
+        if ((Get-Service SharedAccess).Status -ne 'Stopped') {
+            $procId = (Get-CimInstance Win32_Service -Filter "Name='SharedAccess'").ProcessId
+            if ($procId) {
+                $others = @(Get-CimInstance Win32_Service -Filter "ProcessId=$procId" | Where-Object { $_.Name -ne 'SharedAccess' })
+                if ($others.Count -gt 0) {
+                    Write-Info "[ERROR] The ICS service does not stop and shares its process with other services; restart Windows." Red
+                    return $false
+                }
+                Write-Info "The ICS service does not stop; ending its process." Yellow
+                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    # Right after its process was ended, the service may refuse to start for a moment: retry
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        try { Start-Service SharedAccess -ErrorAction Stop } catch {}
+        if ((Get-Service SharedAccess).Status -eq 'Running') { return $true }
+        Start-Sleep -Seconds 2
+    }
+    return $false
 }
 
 function Exit-With($code) {
@@ -92,7 +129,16 @@ if (-not $internet) {
     Exit-With 1
 }
 
-# 3. Map both adapters to their ICS connections (matched by interface GUID, never by name)
+# 3. With -Reset, restart the ICS service before touching any sharing setting (those calls hang on a hung service)
+if ($Reset) {
+    Write-Info "Restarting the Windows Internet Connection Sharing service..." Yellow
+    if (-not (Restart-IcsService)) {
+        Write-Info "[ERROR] Could not restart the Windows Internet Connection Sharing service (SharedAccess)." Red
+        Exit-With 1
+    }
+}
+
+# 4. Map both adapters to their ICS connections (matched by interface GUID, never by name)
 regsvr32 /s hnetcfg.dll
 $netShare = New-Object -ComObject HNetCfg.HNetShare
 
@@ -125,9 +171,10 @@ $privCfg = $netShare.INetSharingConfigurationForINetConnection.Invoke($privConn)
 # SharingConnectionType: 0 = public (internet side), 1 = private (receives the shared internet)
 $pubOk = $pubCfg.SharingEnabled -and $pubCfg.SharingConnectionType -eq 0
 $privOk = $privCfg.SharingEnabled -and $privCfg.SharingConnectionType -eq 1
+$looksOk = $pubOk -and $privOk
 
 if ($CheckOnly) {
-    if ($pubOk -and $privOk -and $others.Count -eq 0) {
+    if ($looksOk -and $others.Count -eq 0) {
         Write-Info "ICS active: '$($internet.Name)' -> '$($headset.Name)'"
         exit 0
     }
@@ -140,7 +187,7 @@ if (-not $NonInteractive) {
     Write-Info "Target Headset adapter: '$($headset.Name)'" Green
 }
 
-# 4. Windows allows a single shared pair. A connection shared as public elsewhere is just a previous
+# 5. Windows allows a single shared pair. A connection shared as public elsewhere is just a previous
 #    internet connection (e.g. Wi-Fi before switching to Ethernet): replace it. Another connection shared
 #    as private means another device receives the shared internet: never take it away silently.
 $otherPrivate = @($others | Where-Object { $_.Type -eq 1 })
@@ -168,7 +215,7 @@ foreach ($other in $others) {
     }
 }
 
-# 5. Our own two connections: reset them only if they are not already shared the right way
+# 6. Our own two connections: reset them only if they are not already shared the right way
 if ($pubCfg.SharingEnabled -and -not $pubOk) { try { $pubCfg.DisableSharing() } catch {} }
 if ($privCfg.SharingEnabled -and -not $privOk) { try { $privCfg.DisableSharing() } catch {} }
 
@@ -183,7 +230,7 @@ if (-not ($pubOk -and $privOk)) {
     }
 }
 
-# 6. Ensure the Windows SharedAccess (ICS) service is enabled and running, and survives reboots
+# 7. Ensure the Windows SharedAccess (ICS) service is enabled and running, and survives reboots
 Set-Service -Name SharedAccess -StartupType Automatic -ErrorAction SilentlyContinue
 Start-Service -Name SharedAccess -ErrorAction SilentlyContinue
 $regPath = "HKLM:\Software\Microsoft\Windows\CurrentVersion\SharedAccess"

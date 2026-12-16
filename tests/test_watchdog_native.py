@@ -81,12 +81,17 @@ def test_pick_ncm_adapter_prefers_meta_and_up():
 class FakeHeadset:
     """Answers the adb commands the native link uses, like a Quest 3 does."""
 
-    def __init__(self, functions="", lease="192.168.137.120", internet=True):
+    def __init__(self, functions="", lease="192.168.137.120", internet=True, dhcp_works=lambda: True,
+                 on_reenumerate=lambda: None):
         self.functions = functions
+        self.on_reenumerate = on_reenumerate  # the PC sees the USB network adapter (re)appear
+        self.usb_resets = 0
+        self.dhcp_works = dhcp_works  # whether the PC answers DHCP requests
         self.lease = lease  # address the headset gets once ICS serves DHCP
         self.has_lease = False
         self.internet = internet
         self.vpn_up = False
+        self.kicks = 0
         self.commands = []
 
     def run_adb(self, args, timeout=None, merge_output=False):
@@ -95,8 +100,15 @@ class FakeHeadset:
         if cmd == "shell svc usb getFunctions":
             return 0, self.functions
         if cmd == "shell svc usb setFunctions ncm":
+            if self.functions != "ncm":
+                self.on_reenumerate()
             self.functions = "ncm"
             return 0, "setCurrentFunctions opId:1"
+        if cmd == "shell svc usb resetUsbGadget":
+            self.usb_resets += 1
+            self.functions = ""
+            self.has_lease = False
+            return 0, ""
         if cmd == "wait-for-device":
             return 0, ""
         if cmd == "shell dumpsys ethernet":
@@ -104,7 +116,8 @@ class FakeHeadset:
         if cmd == "shell ip -o link":
             return 0, IP_LINK if self.functions == "ncm" else ""
         if cmd.startswith("shell cmd ethernet set-ip-configuration"):
-            self.has_lease = True
+            self.kicks += 1
+            self.has_lease = self.dhcp_works()
             return 0, "written"
         if cmd.startswith("shell ip -o -4 addr show"):
             return 0, IP_ADDR_USB0.replace("192.168.137.120", self.lease) if self.has_lease else ""
@@ -121,20 +134,34 @@ class FakeHeadset:
 @pytest.fixture
 def pc(monkeypatch):
     """Fake Windows host: admin, one UsbNcm adapter, ICS enabled on demand."""
-    state = {"ics": False, "ics_code": ncm_windows.ICS_OK, "adapter": True}
+    # stale: ICS reports sharing as on but its DHCP server does not answer (after a Windows restart)
+    # reset_code / reset_fixes: what a reset (ICS service restart) returns, and whether it fixes ICS anyway
+    state = {"ics": False, "ics_code": ncm_windows.ICS_OK, "adapter": True, "stale": False, "resets": 0,
+             "reset_code": None, "reset_fixes": True,
+             # deaf: Windows does not answer on the adapter until it sees it (re)appear (after a PC restart)
+             "deaf": False, "hardened": 0}
     monkeypatch.setattr(ncm_windows, "is_windows", lambda: True)
     monkeypatch.setattr(ncm_windows, "is_admin", lambda: True)
     monkeypatch.setattr(
         ncm_windows, "find_ncm_adapter",
         lambda: {"Name": "Ethernet 3", "ifIndex": 55, "Status": "Up"} if state["adapter"] else None,
     )
-    monkeypatch.setattr(ncm_windows, "harden_adapter", lambda i: None)
+    monkeypatch.setattr(ncm_windows, "harden_adapter", lambda i: state.__setitem__("hardened", state["hardened"] + 1))
+    monkeypatch.setattr(ncm_windows, "ensure_private_profile", lambda i: None)
     monkeypatch.setattr(ncm_windows, "ensure_firewall", lambda: True)
     monkeypatch.setattr(ncm_windows, "ics_is_active", lambda i: state["ics"])
 
-    def run_ics_script(if_index, check_only=False, timeout=45.0):
+    def run_ics_script(if_index, check_only=False, reset=False, timeout=None):
+        if reset:
+            state["resets"] += 1
+            if state["reset_code"] is not None:
+                if state["reset_fixes"]:
+                    state["ics"], state["stale"] = True, False
+                return state["reset_code"], "TIMEOUT"
         if state["ics_code"] == ncm_windows.ICS_OK:
             state["ics"] = True
+            if reset:
+                state["stale"] = False
         return state["ics_code"], "done"
 
     monkeypatch.setattr(ncm_windows, "run_ics_script", run_ics_script)
@@ -142,7 +169,16 @@ def pc(monkeypatch):
     monkeypatch.setattr(time, "sleep", lambda s: None)
     monkeypatch.setattr(wd, "NATIVE_LEASE_TIMEOUT_SEC", 0.05)
     monkeypatch.setattr(wd, "NATIVE_ADAPTER_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(wd, "NATIVE_LEASE_BEFORE_ICS_RESET_SEC", 0.05)
     return state
+
+
+def dhcp_works(pc):
+    return lambda: pc["ics"] and not pc["stale"] and not pc["deaf"]
+
+
+def replugs_fix(pc):
+    return lambda: pc.__setitem__("deaf", False)
 
 
 def make_supervisor(headset, mode=wd.MODE_AUTO):
@@ -247,3 +283,97 @@ def test_health_reapplies_ics(pc):
     pc["adapter"] = False
     sup.last_native_pc_check = 0.0
     assert sup.check_tunnel_health("Q3") is False
+
+
+def test_stale_ics_after_windows_restart_is_reset(pc):
+    # ICS says it is on (so it is not re-applied), but its DHCP server does not answer until reset
+    pc["ics"] = True
+    pc["stale"] = True
+    headset = FakeHeadset(dhcp_works=dhcp_works(pc))
+    sup = make_supervisor(headset)
+    assert sup.setup_headset_tether("Q3")
+    assert sup.active_native_mode
+    assert pc["resets"] == 1
+    assert sup.native_headset_ip == "192.168.137.120"
+
+
+def test_working_ics_is_not_reset(pc):
+    pc["ics"] = True
+    headset = FakeHeadset(dhcp_works=dhcp_works(pc))
+    sup = make_supervisor(headset)
+    assert sup.setup_headset_tether("Q3")
+    assert sup.active_native_mode
+    assert pc["resets"] == 0
+    # the headset is asked for an address right away, without waiting for its DHCP backoff
+    assert headset.kicks == 1
+
+
+def test_no_lease_even_after_reset_falls_back(pc):
+    pc["ics"] = True
+    headset = FakeHeadset(dhcp_works=lambda: False)
+    sup = make_supervisor(headset)
+    headset.vpn_up = True
+    assert sup.setup_headset_tether("Q3")
+    assert not sup.active_native_mode
+    assert pc["resets"] == 1
+    assert sup.native_retry_at > time.monotonic()
+
+
+def test_reset_timeout_after_ics_was_fixed_still_comes_up(pc):
+    # restarting a hung ICS service is slow: the script may time out after having fixed ICS
+    pc["ics"] = True
+    pc["stale"] = True
+    pc["reset_code"] = -1
+    headset = FakeHeadset(dhcp_works=dhcp_works(pc))
+    sup = make_supervisor(headset)
+    assert sup.setup_headset_tether("Q3")
+    assert sup.active_native_mode
+
+
+def test_failed_reset_falls_back(pc):
+    pc["ics"] = True
+    pc["stale"] = True
+    pc["reset_code"] = ncm_windows.ICS_ERROR
+    pc["reset_fixes"] = False
+    headset = FakeHeadset(dhcp_works=dhcp_works(pc))
+    sup = make_supervisor(headset)
+    headset.vpn_up = True
+    assert sup.setup_headset_tether("Q3")
+    assert not sup.active_native_mode
+    assert pc["resets"] == 1
+
+
+def test_headset_already_in_network_mode_is_replugged_at_launch(pc):
+    # PC restarted with the headset left in network mode: nothing re-enumerates on its own
+    pc["ics"] = True
+    pc["deaf"] = True
+    headset = FakeHeadset(functions="ncm", dhcp_works=dhcp_works(pc), on_reenumerate=replugs_fix(pc))
+    sup = make_supervisor(headset)
+    assert sup.setup_headset_tether("Q3")
+    assert sup.active_native_mode
+    assert headset.usb_resets == 1
+    assert pc["resets"] == 0  # no ICS service restart needed
+
+
+def test_replug_only_once_per_run_at_launch(pc):
+    pc["ics"] = True
+    headset = FakeHeadset(functions="ncm", dhcp_works=dhcp_works(pc), on_reenumerate=replugs_fix(pc))
+    sup = make_supervisor(headset)
+    assert sup.bring_up_native("Q3")
+    sup.active_native_mode = False
+    assert sup.bring_up_native("Q3")
+    assert headset.usb_resets == 1
+
+
+def test_no_lease_replugs_before_restarting_ics(pc):
+    pc["ics"] = True
+    pc["deaf"] = True
+    headset = FakeHeadset(functions="ncm", dhcp_works=dhcp_works(pc), on_reenumerate=replugs_fix(pc))
+    sup = make_supervisor(headset)
+    sup.native_replugged_serials.add("Q3")  # not the first attempt of this run
+    assert sup.setup_headset_tether("Q3")
+    assert sup.active_native_mode
+    assert headset.usb_resets == 1
+    assert pc["resets"] == 0
+    # the network profile is set Private again after the adapter re-appeared
+    assert pc["hardened"] == 2

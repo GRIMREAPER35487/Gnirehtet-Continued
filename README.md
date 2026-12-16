@@ -100,9 +100,11 @@ On the headset, only the USB mode changes. It resets when you unplug the cable o
 | `Device unauthorized!` | Put the headset on and accept **Allow USB debugging**. |
 | `VPN did not come up` (relay) | Wake the headset and accept the VPN prompt. |
 | `ADB command timed out` | ADB is slow to answer. With the native link, your connection isn't affected. |
-| No internet on the headset in native mode | Check that the PC itself is online, then run `setup_ics.cmd` to re-apply sharing. |
+| `Reconnecting the USB network link...` | Normal at launch: the watchdog resets the headset's USB link once, like replugging the cable, because after a PC restart Windows may not answer on the adapter until it sees it reappear. It does it again if the headset gets no address. |
+| `Restarting the ICS service...` | The Windows ICS service can hang after a Windows restart (sharing shows as on, but the headset gets no address). The watchdog restarts it by itself if a USB reconnect didn't help. |
+| No internet on the headset in native mode | Check that the PC itself is online, then run `setup_ics.cmd`: it restarts the Windows ICS service and re-applies sharing. |
 
-`setup_ics.cmd` can always be run by hand: it finds the headset adapter and your internet connection automatically.
+`setup_ics.cmd` can always be run by hand: it finds the headset adapter and your internet connection automatically, restarts the Windows ICS service (even when it hangs) and re-applies sharing.
 
 ---
 

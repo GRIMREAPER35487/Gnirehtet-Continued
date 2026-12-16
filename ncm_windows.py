@@ -119,14 +119,26 @@ def adapter_ipv4_addresses(if_index: int) -> List[str]:
     return [l.strip() for l in out.splitlines() if l.strip() and not l.strip().startswith("169.254.")]
 
 
-def run_ics_script(if_index: int, check_only: bool = False, timeout: float = 45.0) -> Tuple[int, str]:
-    """Runs setup_ics.ps1 non-interactively for the given headset adapter."""
+# setup_ics.ps1 timeouts. Changing sharing can take Windows a long time, and a script killed halfway may leave
+# sharing switched off, so these are generous. Restarting a hung ICS service takes up to ~45s more.
+ICS_CHECK_TIMEOUT_SEC = 45.0
+ICS_APPLY_TIMEOUT_SEC = 120.0
+ICS_RESET_TIMEOUT_SEC = 180.0
+
+
+def run_ics_script(if_index: int, check_only: bool = False, reset: bool = False, timeout: Optional[float] = None) -> Tuple[int, str]:
+    """Runs setup_ics.ps1 non-interactively for the given headset adapter.
+    With reset, the ICS service is restarted first (it can hang after a Windows restart)."""
+    if timeout is None:
+        timeout = ICS_CHECK_TIMEOUT_SEC if check_only else (ICS_RESET_TIMEOUT_SEC if reset else ICS_APPLY_TIMEOUT_SEC)
     args = [
         "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", ICS_SCRIPT, "-HeadsetIfIndex", str(int(if_index)), "-NonInteractive",
     ]
     if check_only:
         args.append("-CheckOnly")
+    if reset:
+        args.append("-Reset")
     try:
         res = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=_NO_WINDOW)
         return res.returncode, ((res.stdout or "") + (res.stderr or "")).strip()
@@ -138,7 +150,7 @@ def run_ics_script(if_index: int, check_only: bool = False, timeout: float = 45.
 
 def ics_is_active(if_index: int) -> Optional[bool]:
     """True if ICS shares the internet connection to this adapter, False if not, None if unknown."""
-    code, _ = run_ics_script(if_index, check_only=True, timeout=20.0)
+    code, _ = run_ics_script(if_index, check_only=True)
     if code == ICS_OK:
         return True
     if code == ICS_NOT_CONFIGURED:
@@ -176,6 +188,17 @@ def ensure_firewall() -> bool:
         capture_output=True, creationflags=_NO_WINDOW,
     )
     return res.returncode == 0
+
+
+def ensure_private_profile(if_index: int):
+    """Marks the headset's network Private if Windows has made it Public again (it does for networks it
+    thinks are new, e.g. after ICS restarts)."""
+    run_powershell(
+        f"$p = Get-NetConnectionProfile -InterfaceIndex {int(if_index)} -ErrorAction SilentlyContinue; "
+        "if ($p -and $p.NetworkCategory -ne 'Private') { "
+        f"Set-NetConnectionProfile -InterfaceIndex {int(if_index)} -NetworkCategory Private -ErrorAction SilentlyContinue }}",
+        timeout=15,
+    )
 
 
 def harden_adapter(if_index: int):
